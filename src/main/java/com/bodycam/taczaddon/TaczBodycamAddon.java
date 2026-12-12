@@ -4,6 +4,8 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.math.Axis;
 import com.tacz.guns.api.entity.IGunOperator;
+import com.tacz.guns.client.renderer.crosshair.CrosshairType;
+import com.tacz.guns.config.client.RenderConfig;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
@@ -23,6 +25,7 @@ import net.neoforged.bus.api.IEventBus;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.loading.FMLEnvironment;
+import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.InputEvent;
 import net.neoforged.neoforge.client.event.RenderGuiEvent;
 import net.neoforged.neoforge.client.event.RenderGuiLayerEvent;
@@ -190,7 +193,19 @@ public class TaczBodycamAddon {
             }
         }
     }
+
     public static class DynamicCrosshairRenderer {
+        @SubscribeEvent
+        public void onClientTick(ClientTickEvent.Post event) {
+            // Принудительно отключаем встроенную центральную точку TACZ, чтобы осталась только точка от ствола
+            try {
+                if (RenderConfig.CROSSHAIR_TYPE.get() != CrosshairType.NONE) {
+                    RenderConfig.CROSSHAIR_TYPE.set(CrosshairType.NONE);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
         @SubscribeEvent
         public void onKeyInput(InputEvent.Key event) {
             Minecraft mc = Minecraft.getInstance();
@@ -207,9 +222,9 @@ public class TaczBodycamAddon {
 
         @SubscribeEvent
         public void onRenderCrosshairPre(RenderGuiLayerEvent.Pre event) {
-            if (!event.getName().equals(VanillaGuiLayers.CROSSHAIR)) return;
-            Minecraft mc = Minecraft.getInstance();
-            if (mc.player != null && isTaczGun(mc.player.getMainHandItem())) {
+            ResourceLocation name = event.getName();
+            if (name.equals(VanillaGuiLayers.CROSSHAIR)
+                    || (name.getNamespace().equals("tacz") && name.getPath().contains("crosshair"))) {
                 event.setCanceled(true);
             }
         }
@@ -332,7 +347,6 @@ public class TaczBodycamAddon {
 
         float freeScale = Mth.lerp(aimTransition, 1.0f, 0.04f);
 
-        // Исправленные знаки: при повороте вправо ствол смещается и поворачивается влево (отстает), а затем догоняет
         pose.translate(
                 (0.068f * hipfireWeight) - swayX - (clientFreeYaw * 0.0052f * freeScale),
                 (-0.062f * hipfireWeight) - swayY + (clientFreePitch * 0.0052f * freeScale),
@@ -344,3 +358,4 @@ public class TaczBodycamAddon {
         pose.mulPose(Axis.ZP.rotationDegrees((-3.8f * hipfireWeight) - (clientFreeYaw * 0.42f * freeScale)));
     }
 }
+
