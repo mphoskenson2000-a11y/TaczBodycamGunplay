@@ -12,12 +12,9 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.Vec3;
-import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.Mod;
-import net.neoforged.fml.loading.FMLEnvironment;
-import net.neoforged.neoforge.client.event.BeforeRenderHandEvent;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
 
@@ -28,11 +25,13 @@ public class TaczBodycamAddon {
     public static float freeAimYaw = 0f;
     public static float freeAimPitch = 0f;
 
+    private static float prevYaw = 0f;
+    private static float prevPitch = 0f;
+    private static float aimTransition = 0f;
+    private static float walkBobTime = 0f;
+
     public TaczBodycamAddon(IEventBus modEventBus) {
         NeoForge.EVENT_BUS.register(new ServerBallisticsHandler());
-        if (FMLEnvironment.dist == Dist.CLIENT) {
-            NeoForge.EVENT_BUS.register(new ClientWeaponSwayHandler());
-        }
     }
 
     public static boolean isTaczGun(ItemStack stack) {
@@ -100,71 +99,55 @@ public class TaczBodycamAddon {
             }
         }
     }
-    public static class ClientWeaponSwayHandler {
-        private float prevYaw = 0f;
-        private float prevPitch = 0f;
-        private float aimTransition = 0f;
-        private float walkBobTime = 0f;
+    public static void applyWeaponFreeAim(PoseStack pose, Player player, float pt) {
+        if (player == null) return;
 
-        // BeforeRenderHandEvent срабатывает ДО рендера моделей TACZ и двигает всю матрицу рук!
-        @SubscribeEvent
-        public void onBeforeRenderHand(BeforeRenderHandEvent event) {
-            Minecraft mc = Minecraft.getInstance();
-            Player player = mc.player;
-            if (player == null) return;
-
-            ItemStack mainHand = player.getMainHandItem();
-            if (!isTaczGun(mainHand)) {
-                freeAimYaw = 0f;
-                freeAimPitch = 0f;
-                aimTransition = 0f;
-                return;
-            }
-
-            boolean aiming = mc.options.keyUse.isDown() || player.isUsingItem();
-            aimTransition = Mth.lerp(aiming ? 0.28f : 0.10f, aimTransition, aiming ? 1.0f : 0.0f);
-            float hipfireWeight = 1.0f - aimTransition;
-
-            float pt = event.getPartialTick();
-            float currentYaw = player.getViewYRot(pt);
-            float currentPitch = player.getViewXRot(pt);
-
-            float dYaw = Mth.wrapDegrees(currentYaw - prevYaw);
-            float dPitch = currentPitch - prevPitch;
-            prevYaw = currentYaw;
-            prevPitch = currentPitch;
-
-            // Свободная зона: руки сильно отстают от поворота камеры (до ±26° по горизонтали, ±20° по вертикали)
-            freeAimYaw = Mth.clamp(freeAimYaw + dYaw * 1.25f, -26.0f, 26.0f);
-            freeAimPitch = Mth.clamp(freeAimPitch + dPitch * 1.25f, -20.0f, 20.0f);
-
-            // Медленное возвращение ствола к центру экрана
-            float returnSpeed = aiming ? 0.35f : 0.028f;
-            freeAimYaw = Mth.lerp(returnSpeed, freeAimYaw, 0.0f);
-            freeAimPitch = Mth.lerp(returnSpeed, freeAimPitch, 0.0f);
-
-            double dx = player.getX() - player.xo;
-            double dz = player.getZ() - player.zo;
-            double speed = Math.sqrt(dx * dx + dz * dz);
-            walkBobTime += (player.isSprinting() ? 0.18f : 0.11f) * (speed > 0.01 ? 1.0f : 0.25f);
-
-            float swayX = Mth.cos(walkBobTime) * (0.008f + (float) speed * 0.19f) * hipfireWeight;
-            float swayY = Math.abs(Mth.sin(walkBobTime)) * (0.007f + (float) speed * 0.16f) * hipfireWeight;
-
-            PoseStack pose = event.getPoseStack();
-            float freeScale = Mth.lerp(aimTransition, 1.0f, 0.04f);
-
-            // Позиция оружия снизу правее от центра при стрельбе от бедра (+0.08 вправо, -0.075 вниз)
-            pose.translate(
-                    (0.08f * hipfireWeight) - swayX - (freeAimYaw * 0.0072f * freeScale),
-                    (-0.075f * hipfireWeight) - swayY + (freeAimPitch * 0.0072f * freeScale),
-                    0.0f
-            );
-
-            // Разворот ствола и рук вслед за углом отставания
-            pose.mulPose(Axis.YP.rotationDegrees(-freeAimYaw * 1.15f * freeScale));
-            pose.mulPose(Axis.XP.rotationDegrees(-freeAimPitch * 1.15f * freeScale));
-            pose.mulPose(Axis.ZP.rotationDegrees((-4.5f * hipfireWeight) - (freeAimYaw * 0.52f * freeScale)));
+        ItemStack mainHand = player.getMainHandItem();
+        if (!isTaczGun(mainHand)) {
+            freeAimYaw = 0f;
+            freeAimPitch = 0f;
+            aimTransition = 0f;
+            return;
         }
+
+        Minecraft mc = Minecraft.getInstance();
+        boolean aiming = mc.options.keyUse.isDown() || player.isUsingItem();
+        aimTransition = Mth.lerp(aiming ? 0.28f : 0.10f, aimTransition, aiming ? 1.0f : 0.0f);
+        float hipfireWeight = 1.0f - aimTransition;
+
+        float currentYaw = player.getViewYRot(pt);
+        float currentPitch = player.getViewXRot(pt);
+
+        float dYaw = Mth.wrapDegrees(currentYaw - prevYaw);
+        float dPitch = currentPitch - prevPitch;
+        prevYaw = currentYaw;
+        prevPitch = currentPitch;
+
+        freeAimYaw = Mth.clamp(freeAimYaw + dYaw * 1.25f, -26.0f, 26.0f);
+        freeAimPitch = Mth.clamp(freeAimPitch + dPitch * 1.25f, -20.0f, 20.0f);
+
+        float returnSpeed = aiming ? 0.35f : 0.028f;
+        freeAimYaw = Mth.lerp(returnSpeed, freeAimYaw, 0.0f);
+        freeAimPitch = Mth.lerp(returnSpeed, freeAimPitch, 0.0f);
+
+        double dx = player.getX() - player.xo;
+        double dz = player.getZ() - player.zo;
+        double speed = Math.sqrt(dx * dx + dz * dz);
+        walkBobTime += (player.isSprinting() ? 0.18f : 0.11f) * (speed > 0.01 ? 1.0f : 0.25f);
+
+        float swayX = Mth.cos(walkBobTime) * (0.008f + (float) speed * 0.19f) * hipfireWeight;
+        float swayY = Math.abs(Mth.sin(walkBobTime)) * (0.007f + (float) speed * 0.16f) * hipfireWeight;
+
+        float freeScale = Mth.lerp(aimTransition, 1.0f, 0.04f);
+
+        pose.translate(
+                (0.08f * hipfireWeight) - swayX - (freeAimYaw * 0.0072f * freeScale),
+                (-0.075f * hipfireWeight) - swayY + (freeAimPitch * 0.0072f * freeScale),
+                0.0f
+        );
+
+        pose.mulPose(Axis.YP.rotationDegrees(-freeAimYaw * 1.15f * freeScale));
+        pose.mulPose(Axis.XP.rotationDegrees(-freeAimPitch * 1.15f * freeScale));
+        pose.mulPose(Axis.ZP.rotationDegrees((-4.5f * hipfireWeight) - (freeAimYaw * 0.52f * freeScale)));
     }
 }
