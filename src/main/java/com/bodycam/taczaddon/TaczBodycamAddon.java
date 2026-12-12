@@ -80,7 +80,6 @@ public class TaczBodycamAddon {
         }
     }
 
-    // Автоматически прописывает CrosshairType = "NONE" в файл конфига TACZ у всех игроков сборки
     private static void forceDisableTaczCrosshairInFile() {
         try {
             Path configPath = FMLPaths.CONFIGDIR.get().resolve("tacz").resolve("tacz-client.toml");
@@ -266,9 +265,11 @@ public class TaczBodycamAddon {
                 return;
             }
 
+            // Прячем точку при беге (спринте), перезарядке, осмотре оружия (H), прицеливании (ПКМ) или открытом меню
             boolean reloading = isReloadingTacz(player);
             boolean inspecting = System.currentTimeMillis() < inspectHideUntil;
-            boolean shouldHide = reloading || inspecting || (aimTransition > 0.5f) || (mc.screen != null);
+            boolean sprinting = player.isSprinting();
+            boolean shouldHide = sprinting || reloading || inspecting || (aimTransition > 0.5f) || (mc.screen != null);
 
             dotHideFade = Mth.lerp(0.22f, dotHideFade, shouldHide ? 1.0f : 0.0f);
             float visibility = 1.0f - dotHideFade;
