@@ -42,16 +42,20 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 @Mod(TaczBodycamAddon.MOD_ID)
 public class TaczBodycamAddon {
     public static final String MOD_ID = "tacz_bodycam_gunplay";
+    private static final Random RANDOM = new Random();
 
     public static class AimState {
         public float freeYaw = 0f;
         public float freePitch = 0f;
+        public float recoilYaw = 0f;
+        public float recoilPitch = 0f;
         public float prevYaw = 0f;
         public float prevPitch = 0f;
         public boolean initialized = false;
@@ -61,6 +65,10 @@ public class TaczBodycamAddon {
 
     public static float clientFreeYaw = 0f;
     public static float clientFreePitch = 0f;
+    public static float clientRecoilYaw = 0f;
+    public static float clientRecoilPitch = 0f;
+    public static float clientRecoilKickZ = 0f;
+
     private static float clientPrevYaw = 0f;
     private static float clientPrevPitch = 0f;
     private static float aimTransition = 0f;
@@ -109,7 +117,6 @@ public class TaczBodycamAddon {
             return false;
         }
     }
-
     public static Vec3[] computeBarrelRay(LivingEntity shooter, float yawOffset, float pitchOffset) {
         float barrelYaw = shooter.getYHeadRot() + yawOffset + 1.1f;
         float barrelPitch = shooter.getXRot() + pitchOffset - 0.6f;
@@ -146,6 +153,8 @@ public class TaczBodycamAddon {
                 state.prevPitch = pitch;
                 state.freeYaw = 0f;
                 state.freePitch = 0f;
+                state.recoilYaw = 0f;
+                state.recoilPitch = 0f;
                 state.initialized = true;
                 return;
             }
@@ -170,6 +179,9 @@ public class TaczBodycamAddon {
                 state.freeYaw = Mth.lerp(0.18f, state.freeYaw, 0.0f);
                 state.freePitch = Mth.lerp(0.18f, state.freePitch, 0.0f);
             }
+
+            state.recoilYaw = Mth.lerp(0.22f, state.recoilYaw, 0.0f);
+            state.recoilPitch = Mth.lerp(0.22f, state.recoilPitch, 0.0f);
         }
 
         @SubscribeEvent
@@ -188,13 +200,22 @@ public class TaczBodycamAddon {
             if (shooter instanceof Player p) {
                 if (p.level().isClientSide) {
                     isAiming = isAiming || Minecraft.getInstance().options.keyUse.isDown();
-                    gunYawOffset = clientFreeYaw;
-                    gunPitchOffset = clientFreePitch;
+                    gunYawOffset = clientFreeYaw + clientRecoilYaw;
+                    gunPitchOffset = clientFreePitch + clientRecoilPitch;
+
+                    float kickMult = isAiming ? 0.25f : 1.0f;
+                    clientRecoilPitch = Mth.clamp(clientRecoilPitch - (2.4f + RANDOM.nextFloat() * 1.4f) * kickMult, -16.0f, 0.0f);
+                    clientRecoilYaw = Mth.clamp(clientRecoilYaw + (RANDOM.nextFloat() - 0.5f) * 2.2f * kickMult, -8.0f, 8.0f);
+                    clientRecoilKickZ = Mth.clamp(clientRecoilKickZ + 0.032f * kickMult, 0.0f, 0.09f);
                 } else {
                     AimState serverState = AIM_STATES.get(p.getUUID());
                     if (serverState != null) {
-                        gunYawOffset = serverState.freeYaw;
-                        gunPitchOffset = serverState.freePitch;
+                        gunYawOffset = serverState.freeYaw + serverState.recoilYaw;
+                        gunPitchOffset = serverState.freePitch + serverState.recoilPitch;
+
+                        float kickMult = isAiming ? 0.25f : 1.0f;
+                        serverState.recoilPitch = Mth.clamp(serverState.recoilPitch - (2.4f + RANDOM.nextFloat() * 1.4f) * kickMult, -16.0f, 0.0f);
+                        serverState.recoilYaw = Mth.clamp(serverState.recoilYaw + (RANDOM.nextFloat() - 0.5f) * 2.2f * kickMult, -8.0f, 8.0f);
                     }
                 }
             }
@@ -265,7 +286,6 @@ public class TaczBodycamAddon {
                 return;
             }
 
-            // Прячем точку при беге (спринте), перезарядке, осмотре оружия (H), прицеливании (ПКМ) или открытом меню
             boolean reloading = isReloadingTacz(player);
             boolean inspecting = System.currentTimeMillis() < inspectHideUntil;
             boolean sprinting = player.isSprinting();
@@ -275,7 +295,7 @@ public class TaczBodycamAddon {
             float visibility = 1.0f - dotHideFade;
             if (visibility <= 0.03f) return;
 
-            Vec3[] ray = computeBarrelRay(player, clientFreeYaw, clientFreePitch);
+            Vec3[] ray = computeBarrelRay(player, clientFreeYaw + clientRecoilYaw, clientFreePitch + clientRecoilPitch);
             Vec3 start = ray[0];
             Vec3 dir = ray[1];
             Vec3 end = start.add(dir.scale(80.0));
@@ -341,6 +361,9 @@ public class TaczBodycamAddon {
         if (!isTaczGun(mainHand)) {
             clientFreeYaw = 0f;
             clientFreePitch = 0f;
+            clientRecoilYaw = 0f;
+            clientRecoilPitch = 0f;
+            clientRecoilKickZ = 0f;
             aimTransition = 0f;
             return;
         }
@@ -365,6 +388,10 @@ public class TaczBodycamAddon {
         clientFreeYaw = Mth.lerp(returnSpeed, clientFreeYaw, 0.0f);
         clientFreePitch = Mth.lerp(returnSpeed, clientFreePitch, 0.0f);
 
+        clientRecoilYaw = Mth.lerp(0.11f, clientRecoilYaw, 0.0f);
+        clientRecoilPitch = Mth.lerp(0.11f, clientRecoilPitch, 0.0f);
+        clientRecoilKickZ = Mth.lerp(0.16f, clientRecoilKickZ, 0.0f);
+
         double dx = player.getX() - player.xo;
         double dz = player.getZ() - player.zo;
         double speed = Math.sqrt(dx * dx + dz * dz);
@@ -375,14 +402,17 @@ public class TaczBodycamAddon {
 
         float freeScale = Mth.lerp(aimTransition, 1.0f, 0.04f);
 
+        float totalYaw = clientFreeYaw + clientRecoilYaw;
+        float totalPitch = clientFreePitch + clientRecoilPitch;
+
         pose.translate(
-                (0.068f * hipfireWeight) - swayX - (clientFreeYaw * 0.0052f * freeScale),
-                (-0.062f * hipfireWeight) - swayY + (clientFreePitch * 0.0052f * freeScale),
-                0.0f
+                (0.068f * hipfireWeight) - swayX - (totalYaw * 0.0052f * freeScale),
+                (-0.062f * hipfireWeight) - swayY + (totalPitch * 0.0052f * freeScale) - (clientRecoilPitch * 0.0035f),
+                clientRecoilKickZ
         );
 
-        pose.mulPose(Axis.YP.rotationDegrees(-clientFreeYaw * 0.95f * freeScale));
-        pose.mulPose(Axis.XP.rotationDegrees(-clientFreePitch * 0.95f * freeScale));
-        pose.mulPose(Axis.ZP.rotationDegrees((-3.8f * hipfireWeight) - (clientFreeYaw * 0.42f * freeScale)));
+        pose.mulPose(Axis.YP.rotationDegrees(-totalYaw * 0.95f * freeScale));
+        pose.mulPose(Axis.XP.rotationDegrees(-totalPitch * 1.15f));
+        pose.mulPose(Axis.ZP.rotationDegrees((-3.8f * hipfireWeight) - (totalYaw * 0.42f * freeScale)));
     }
 }
