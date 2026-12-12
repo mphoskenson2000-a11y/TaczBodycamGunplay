@@ -3,6 +3,7 @@ package com.bodycam.taczaddon;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.math.Axis;
+import com.tacz.guns.api.entity.IGunOperator;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
@@ -22,6 +23,7 @@ import net.neoforged.bus.api.IEventBus;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.loading.FMLEnvironment;
+import net.neoforged.neoforge.client.event.InputEvent;
 import net.neoforged.neoforge.client.event.RenderGuiEvent;
 import net.neoforged.neoforge.client.event.RenderGuiLayerEvent;
 import net.neoforged.neoforge.client.gui.VanillaGuiLayers;
@@ -30,6 +32,7 @@ import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
 import net.neoforged.neoforge.event.tick.PlayerTickEvent;
 import org.joml.Matrix4f;
 import org.joml.Vector4f;
+import org.lwjgl.glfw.GLFW;
 
 import java.util.Map;
 import java.util.UUID;
@@ -54,9 +57,10 @@ public class TaczBodycamAddon {
     private static float clientPrevYaw = 0f;
     private static float clientPrevPitch = 0f;
     private static float aimTransition = 0f;
+    private static float dotHideFade = 0f; // 0 = точка видна, 1 = плавно скрыта (перезарядка / осмотр / бег)
+    private static long inspectHideUntil = 0L;
     private static float walkBobTime = 0f;
 
-    // Сглаженные экранные координаты динамического прицела от дула
     private static float smoothCrosshairX = -1f;
     private static float smoothCrosshairY = -1f;
 
@@ -73,10 +77,20 @@ public class TaczBodycamAddon {
         return id != null && id.getNamespace().equals("tacz");
     }
 
-    // Общий расчет реальной позиции дула и вектора выстрела (используется и для пуль, и для динамического прицела)
+    // Проверка перезарядки через официальный IGunOperator из TACZ
+    public static boolean isReloadingTacz(LivingEntity entity) {
+        if (entity == null) return false;
+        try {
+            IGunOperator op = IGunOperator.fromLivingEntity(entity);
+            return op != null && op.getSynReloadState().getStateType().isReloading();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public static Vec3[] computeBarrelRay(LivingEntity shooter, float yawOffset, float pitchOffset) {
-        float barrelYaw = shooter.getYHeadRot() - yawOffset + 1.4f;
-        float barrelPitch = shooter.getXRot() - pitchOffset - 0.8f;
+        float barrelYaw = shooter.getYHeadRot() + yawOffset + 1.1f;
+        float barrelPitch = shooter.getXRot() + pitchOffset - 0.6f;
 
         Vec3 barrelDir = Vec3.directionFromRotation(barrelPitch, barrelYaw).normalize();
         Vec3 up = new Vec3(0, 1, 0);
@@ -89,8 +103,8 @@ public class TaczBodycamAddon {
         Vec3 localUp = right.cross(barrelDir).normalize();
 
         Vec3 barrelPos = shooter.getEyePosition()
-                .add(right.scale(0.22))
-                .add(localUp.scale(-0.15))
+                .add(right.scale(0.20))
+                .add(localUp.scale(-0.14))
                 .add(barrelDir.scale(0.55));
 
         return new Vec3[]{barrelPos, barrelDir};
@@ -128,8 +142,8 @@ public class TaczBodycamAddon {
                 state.freeYaw = Mth.lerp(0.45f, state.freeYaw, 0f);
                 state.freePitch = Mth.lerp(0.45f, state.freePitch, 0f);
             } else {
-                state.freeYaw = Mth.clamp(state.freeYaw + dYaw * 0.72f, -13.0f, 13.0f);
-                state.freePitch = Mth.clamp(state.freePitch + dPitch * 0.72f, -10.0f, 10.0f);
+                state.freeYaw = Mth.clamp(state.freeYaw - dYaw * 0.72f, -13.0f, 13.0f);
+                state.freePitch = Mth.clamp(state.freePitch - dPitch * 0.72f, -10.0f, 10.0f);
 
                 state.freeYaw = Mth.lerp(0.18f, state.freeYaw, 0.0f);
                 state.freePitch = Mth.lerp(0.18f, state.freePitch, 0.0f);
@@ -177,13 +191,29 @@ public class TaczBodycamAddon {
             }
         }
     }
+
     public static class DynamicCrosshairRenderer {
+        @SubscribeEvent
+        public void onKeyInput(InputEvent.Key event) {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.player == null || mc.screen != null) return;
+            if (!isTaczGun(mc.player.getMainHandItem())) return;
+
+            // Клавиша осмотра оружия в TACZ (по умолчанию H) — плавно прячем точку на время анимации осмотра
+            if (event.getKey() == GLFW.GLFW_KEY_H && event.getAction() == GLFW.GLFW_PRESS) {
+                inspectHideUntil = System.currentTimeMillis() + 3600L;
+            }
+            // Если игрок нажал выстрел или прицел — прерываем скрытие от осмотра и сразу возвращаем точку
+            if (mc.options.keyAttack.isDown() || mc.options.keyUse.isDown()) {
+                inspectHideUntil = 0L;
+            }
+        }
+
         @SubscribeEvent
         public void onRenderCrosshairPre(RenderGuiLayerEvent.Pre event) {
             if (!event.getName().equals(VanillaGuiLayers.CROSSHAIR)) return;
             Minecraft mc = Minecraft.getInstance();
             if (mc.player != null && isTaczGun(mc.player.getMainHandItem())) {
-                // Прячем стандартный статичный прицел в центре, когда в руках оружие TACZ
                 event.setCanceled(true);
             }
         }
@@ -198,8 +228,14 @@ public class TaczBodycamAddon {
                 return;
             }
 
-            // Когда игрок прицелился через коллиматор/мушку — плавно прячем динамическую точку от бедра
-            if (aimTransition > 0.75f) return;
+            // Прячем точку при перезарядке, осмотре оружия (H), прицеливании (ПКМ) или открытом меню
+            boolean reloading = isReloadingTacz(player);
+            boolean inspecting = System.currentTimeMillis() < inspectHideUntil;
+            boolean shouldHide = reloading || inspecting || (aimTransition > 0.5f) || (mc.screen != null);
+
+            dotHideFade = Mth.lerp(0.22f, dotHideFade, shouldHide ? 1.0f : 0.0f);
+            float visibility = 1.0f - dotHideFade;
+            if (visibility <= 0.03f) return;
 
             Vec3[] ray = computeBarrelRay(player, clientFreeYaw, clientFreePitch);
             Vec3 start = ray[0];
@@ -220,7 +256,6 @@ public class TaczBodycamAddon {
                     1.0f
             );
 
-            // Проецируем точку попадания ствола из 3D-мира в 2D-координаты экрана
             Matrix4f viewMatrix = new Matrix4f().rotation(cam.rotation().conjugate());
             relPos.mul(viewMatrix);
 
@@ -245,19 +280,17 @@ public class TaczBodycamAddon {
                 smoothCrosshairX = targetX;
                 smoothCrosshairY = targetY;
             } else {
-                smoothCrosshairX = Mth.lerp(0.45f, smoothCrosshairX, targetX);
-                smoothCrosshairY = Mth.lerp(0.45f, smoothCrosshairY, targetY);
+                smoothCrosshairX = Mth.lerp(0.55f, smoothCrosshairX, targetX);
+                smoothCrosshairY = Mth.lerp(0.55f, smoothCrosshairY, targetY);
             }
 
             int cx = Math.round(smoothCrosshairX);
             int cy = Math.round(smoothCrosshairY);
 
-            float visibility = 1.0f - (aimTransition / 0.75f);
             int bgAlpha = (int) (visibility * 90f);
-            int dotAlpha = (int) (visibility * 185f);
+            int dotAlpha = (int) (visibility * 195f);
 
             RenderSystem.enableBlend();
-            // Аккуратный мрачноватый маркер точки попадания дула (темная подложка + тускло-белое ядро)
             gui.fill(cx - 1, cy - 1, cx + 2, cy + 2, (bgAlpha << 24));
             gui.fill(cx, cy, cx + 1, cy + 1, (dotAlpha << 24) | 0x00D8D8D8);
         }
@@ -287,8 +320,8 @@ public class TaczBodycamAddon {
         clientPrevYaw = currentYaw;
         clientPrevPitch = currentPitch;
 
-        clientFreeYaw = Mth.clamp(clientFreeYaw + dYaw * 0.72f, -13.0f, 13.0f);
-        clientFreePitch = Mth.clamp(clientFreePitch + dPitch * 0.72f, -10.0f, 10.0f);
+        clientFreeYaw = Mth.clamp(clientFreeYaw - dYaw * 0.72f, -13.0f, 13.0f);
+        clientFreePitch = Mth.clamp(clientFreePitch - dPitch * 0.72f, -10.0f, 10.0f);
 
         float returnSpeed = aiming ? 0.38f : 0.085f;
         clientFreeYaw = Mth.lerp(returnSpeed, clientFreeYaw, 0.0f);
@@ -305,13 +338,14 @@ public class TaczBodycamAddon {
         float freeScale = Mth.lerp(aimTransition, 1.0f, 0.04f);
 
         pose.translate(
-                (0.068f * hipfireWeight) - swayX - (clientFreeYaw * 0.0055f * freeScale),
-                (-0.062f * hipfireWeight) - swayY + (clientFreePitch * 0.0055f * freeScale),
+                (0.068f * hipfireWeight) - swayX + (clientFreeYaw * 0.0052f * freeScale),
+                (-0.062f * hipfireWeight) - swayY - (clientFreePitch * 0.0052f * freeScale),
                 0.0f
         );
 
-        pose.mulPose(Axis.YP.rotationDegrees(-clientFreeYaw * 0.95f * freeScale));
-        pose.mulPose(Axis.XP.rotationDegrees(-clientFreePitch * 0.95f * freeScale));
-        pose.mulPose(Axis.ZP.rotationDegrees((-3.8f * hipfireWeight) - (clientFreeYaw * 0.42f * freeScale)));
+        pose.mulPose(Axis.YP.rotationDegrees(clientFreeYaw * 0.95f * freeScale));
+        pose.mulPose(Axis.XP.rotationDegrees(clientFreePitch * 0.95f * freeScale));
+        pose.mulPose(Axis.ZP.rotationDegrees((-3.8f * hipfireWeight) + (clientFreeYaw * 0.42f * freeScale)));
     }
 }
+
