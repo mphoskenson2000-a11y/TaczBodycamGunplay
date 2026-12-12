@@ -25,6 +25,10 @@ import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
 public class TaczBodycamAddon {
     public static final String MOD_ID = "tacz_bodycam_gunplay";
 
+    // Текущий угол отклонения «свободных рук» от центра камеры (в градусах)
+    public static float freeAimYaw = 0f;
+    public static float freeAimPitch = 0f;
+
     public TaczBodycamAddon(IEventBus modEventBus) {
         NeoForge.EVENT_BUS.register(new ServerBallisticsHandler());
         if (FMLEnvironment.dist == Dist.CLIENT) {
@@ -38,7 +42,7 @@ public class TaczBodycamAddon {
         return id != null && id.getNamespace().equals("tacz");
     }
 
-    // 1. СЕРВЕРНАЯ И КЛИЕНТСКАЯ БАЛЛИСТИКА: пули вылетают из позиции ствола, а не из глаз
+    // 1. БАЛЛИСТИКА ИЗ СТВОЛА: пуля вылетает из дула И летит с учетом отклонения свободных рук
     public static class ServerBallisticsHandler {
         @SubscribeEvent
         public void onEntitySpawn(EntityJoinLevelEvent event) {
@@ -49,13 +53,18 @@ public class TaczBodycamAddon {
             if (!(owner instanceof LivingEntity shooter)) return;
             if (!isTaczGun(shooter.getMainHandItem())) return;
 
-            // Проверяем, не зажат ли прицел (на сервере проверяем через shift/using или через метод TACZ)
             boolean isAiming = shooter.isUsingItem();
+            float gunYawOffset = 0f;
+            float gunPitchOffset = 0f;
+
             if (shooter instanceof Player p && p.level().isClientSide) {
                 isAiming = isAiming || Minecraft.getInstance().options.keyUse.isDown();
+                if (!isAiming) {
+                    gunYawOffset = freeAimYaw;
+                    gunPitchOffset = freeAimPitch;
+                }
             }
 
-            // При прицеливании пуля летит строго из центра прицела; от бедра — из ствола справа снизу
             if (!isAiming) {
                 Vec3 look = shooter.getLookAngle().normalize();
                 Vec3 up = new Vec3(0, 1, 0);
@@ -67,7 +76,7 @@ public class TaczBodycamAddon {
                 }
                 Vec3 localUp = right.cross(look).normalize();
 
-                // Смещение точки спавна пули в дуло оружия (вправо на 0.24 блока, вниз на 0.16, вперед на 0.45)
+                // Смещаем точку спавна пули в дуло оружия (вправо + вниз + вперед)
                 Vec3 barrelOffset = right.scale(0.24)
                         .add(localUp.scale(-0.16))
                         .add(look.scale(0.45));
@@ -77,17 +86,30 @@ public class TaczBodycamAddon {
                         projectile.getY() + barrelOffset.y,
                         projectile.getZ() + barrelOffset.z
                 );
+
+                // Если ствол еще не догнал камеру — корректируем вектор скорости пули по реальному углу ствола
+                if (Math.abs(gunYawOffset) > 0.1f || Math.abs(gunPitchOffset) > 0.1f) {
+                    Vec3 vel = projectile.getDeltaMovement();
+                    double speed = vel.length();
+                    if (speed > 0.01) {
+                        float radYaw = (float) Math.toRadians(-gunYawOffset * 0.65f);
+                        float radPitch = (float) Math.toRadians(-gunPitchOffset * 0.65f);
+                        Vec3 adjustedDir = look
+                                .add(right.scale(Math.sin(radYaw)))
+                                .add(localUp.scale(Math.sin(radPitch)))
+                                .normalize();
+                        projectile.setDeltaMovement(adjustedDir.scale(speed));
+                    }
+                }
             }
         }
     }
-    // 2. КЛИЕНТСКАЯ ФИЗИКА РУК: оружие снизу правее от центра + инерция "догоняния" камеры
-    // Полностью совместимо с Player Animator (меняет только матрицу рендера от 1-го лица)
+    // 2. НЕЗАВИСИМАЯ ФИЗИКА РУК (FREE AIM DEADZONE): руки живут отдельно и сильно отстают от экрана
     public static class ClientWeaponSwayHandler {
-        private float lagYaw = 0f;
-        private float lagPitch = 0f;
         private float prevYaw = 0f;
         private float prevPitch = 0f;
-        private float aimTransition = 0f; // 0 = от бедра (Bodycam stance), 1 = прицеливание (ADS)
+        private float aimTransition = 0f;
+        private float walkBobTime = 0f;
 
         @SubscribeEvent
         public void onRenderHand(RenderHandEvent event) {
@@ -97,14 +119,15 @@ public class TaczBodycamAddon {
 
             ItemStack mainHand = player.getMainHandItem();
             if (!isTaczGun(mainHand)) {
-                lagYaw = 0f;
-                lagPitch = 0f;
+                freeAimYaw = 0f;
+                freeAimPitch = 0f;
                 aimTransition = 0f;
                 return;
             }
 
             boolean aiming = mc.options.keyUse.isDown() || player.isUsingItem();
-            aimTransition = Mth.lerp(0.22f, aimTransition, aiming ? 1.0f : 0.0f);
+            // При прицеливании оружие быстро подтягивается к глазу, при отпускании — снова «отвязывается»
+            aimTransition = Mth.lerp(aiming ? 0.25f : 0.10f, aimTransition, aiming ? 1.0f : 0.0f);
             float hipfireWeight = 1.0f - aimTransition;
 
             float pt = event.getPartialTick();
@@ -116,38 +139,42 @@ public class TaczBodycamAddon {
             prevYaw = currentYaw;
             prevPitch = currentPitch;
 
-            // Тяжелая инерция: когда поворачиваешь камеру, оружие отстает и плавно догоняет
-            lagYaw = Mth.lerp(0.11f, lagYaw, Mth.clamp(dYaw * 1.15f, -18.0f, 18.0f));
-            lagPitch = Mth.lerp(0.11f, lagPitch, Mth.clamp(dPitch * 1.15f, -15.0f, 15.0f));
+            // Накапливаем отставание рук от поворота камеры (свободный ход до ±24° по горизонтали и ±18° по вертикали)
+            freeAimYaw = Mth.clamp(freeAimYaw + dYaw * 1.15f, -24.0f, 24.0f);
+            freeAimPitch = Mth.clamp(freeAimPitch + dPitch * 1.15f, -18.0f, 18.0f);
 
-            // Живое покачивание при ходьбе и беге от бедра
+            // Очень медленное, тяжелое «дотягивание» рук к центру экрана (создает ощущение отдельной жизни рук)
+            float returnSpeed = aiming ? 0.30f : 0.032f;
+            freeAimYaw = Mth.lerp(returnSpeed, freeAimYaw, 0.0f);
+            freeAimPitch = Mth.lerp(returnSpeed, freeAimPitch, 0.0f);
+
+            // Независимая раскачка рук при движении и дыхании
             double dx = player.getX() - player.xo;
             double dz = player.getZ() - player.zo;
             double speed = Math.sqrt(dx * dx + dz * dz);
-            float walkTime = (player.tickCount + pt) * (player.isSprinting() ? 0.56f : 0.36f);
+            walkBobTime += (player.isSprinting() ? 0.18f : 0.11f) * (speed > 0.01 ? 1.0f : 0.25f);
 
-            float walkSwayX = Mth.cos(walkTime) * (float) speed * 0.16f * hipfireWeight;
-            float walkSwayY = Math.abs(Mth.sin(walkTime)) * (float) speed * 0.14f * hipfireWeight;
+            float swayX = Mth.cos(walkBobTime) * (0.008f + (float) speed * 0.19f) * hipfireWeight;
+            float swayY = Math.abs(Mth.sin(walkBobTime)) * (0.007f + (float) speed * 0.16f) * hipfireWeight;
 
             PoseStack pose = event.getPoseStack();
 
-            // Позиция оружия как в Bodycam: чуть правее (+0.07) и ниже (-0.065) от центра при стрельбе от бедра
-            // При нажатии ПКМ (aimTransition -> 1) сдвиг плавно обнуляется, чтобы прицел встал ровно по центру!
-            float bodycamOffsetX = 0.07f * hipfireWeight;
-            float bodycamOffsetY = -0.065f * hipfireWeight;
+            // Положение оружия снизу правее от центра (как в Bodycam)
+            float bodycamOffsetX = 0.075f * hipfireWeight;
+            float bodycamOffsetY = -0.07f * hipfireWeight;
 
-            float swayScale = Mth.lerp(aimTransition, 1.0f, 0.15f);
+            float freeScale = Mth.lerp(aimTransition, 1.0f, 0.06f);
 
+            // Смещаем и поворачиваем руки на накопленный угол отставания
             pose.translate(
-                    bodycamOffsetX - walkSwayX - (lagYaw * 0.0055f * swayScale),
-                    bodycamOffsetY - walkSwayY + (lagPitch * 0.0055f * swayScale),
+                    bodycamOffsetX - swayX - (freeAimYaw * 0.0068f * freeScale),
+                    bodycamOffsetY - swayY + (freeAimPitch * 0.0068f * freeScale),
                     0.0f
             );
 
-            // Поворот ствола с запаздыванием за камерой + легкий тактический наклон от бедра
-            pose.mulPose(Axis.YP.rotationDegrees(-lagYaw * 0.85f * swayScale));
-            pose.mulPose(Axis.XP.rotationDegrees(-lagPitch * 0.85f * swayScale));
-            pose.mulPose(Axis.ZP.rotationDegrees((-3.5f * hipfireWeight) - (lagYaw * 0.35f * swayScale)));
+            pose.mulPose(Axis.YP.rotationDegrees(-freeAimYaw * 1.05f * freeScale));
+            pose.mulPose(Axis.XP.rotationDegrees(-freeAimPitch * 1.05f * freeScale));
+            pose.mulPose(Axis.ZP.rotationDegrees((-4.0f * hipfireWeight) - (freeAimYaw * 0.48f * freeScale)));
         }
     }
 }
