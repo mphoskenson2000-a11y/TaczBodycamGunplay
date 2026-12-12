@@ -4,8 +4,6 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.math.Axis;
 import com.tacz.guns.api.entity.IGunOperator;
-import com.tacz.guns.client.renderer.crosshair.CrosshairType;
-import com.tacz.guns.config.client.RenderConfig;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
@@ -37,6 +35,8 @@ import org.joml.Matrix4f;
 import org.joml.Vector4f;
 import org.lwjgl.glfw.GLFW;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -66,6 +66,7 @@ public class TaczBodycamAddon {
 
     private static float smoothCrosshairX = -1f;
     private static float smoothCrosshairY = -1f;
+    private static boolean taczCrosshairDisabled = false;
 
     public TaczBodycamAddon(IEventBus modEventBus) {
         NeoForge.EVENT_BUS.register(new BallisticsAndTickHandler());
@@ -193,16 +194,21 @@ public class TaczBodycamAddon {
             }
         }
     }
-
     public static class DynamicCrosshairRenderer {
         @SubscribeEvent
         public void onClientTick(ClientTickEvent.Post event) {
-            // Принудительно отключаем встроенную центральную точку TACZ, чтобы осталась только точка от ствола
+            if (taczCrosshairDisabled) return;
             try {
-                if (RenderConfig.CROSSHAIR_TYPE.get() != CrosshairType.NONE) {
-                    RenderConfig.CROSSHAIR_TYPE.set(CrosshairType.NONE);
-                }
+                Class<?> cfgClass = Class.forName("com.tacz.guns.config.client.RenderConfig");
+                Field field = cfgClass.getDeclaredField("CROSSHAIR_TYPE");
+                Object configValue = field.get(null);
+                Class<?> enumClass = Class.forName("com.tacz.guns.client.renderer.crosshair.CrosshairType");
+                Object noneEnum = Enum.valueOf((Class<Enum>) enumClass, "NONE");
+                Method setMethod = configValue.getClass().getMethod("set", Object.class);
+                setMethod.invoke(configValue, noneEnum);
+                taczCrosshairDisabled = true;
             } catch (Throwable ignored) {
+                taczCrosshairDisabled = true;
             }
         }
 
@@ -358,4 +364,3 @@ public class TaczBodycamAddon {
         pose.mulPose(Axis.ZP.rotationDegrees((-3.8f * hipfireWeight) - (clientFreeYaw * 0.42f * freeScale)));
     }
 }
-
