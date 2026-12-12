@@ -17,7 +17,7 @@ import net.neoforged.bus.api.IEventBus;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.loading.FMLEnvironment;
-import net.neoforged.neoforge.client.event.RenderHandEvent;
+import net.neoforged.neoforge.client.event.BeforeRenderHandEvent;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
 
@@ -25,7 +25,6 @@ import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
 public class TaczBodycamAddon {
     public static final String MOD_ID = "tacz_bodycam_gunplay";
 
-    // Текущий угол отклонения «свободных рук» от центра камеры (в градусах)
     public static float freeAimYaw = 0f;
     public static float freeAimPitch = 0f;
 
@@ -42,7 +41,6 @@ public class TaczBodycamAddon {
         return id != null && id.getNamespace().equals("tacz");
     }
 
-    // 1. БАЛЛИСТИКА ИЗ СТВОЛА: пуля вылетает из дула И летит с учетом отклонения свободных рук
     public static class ServerBallisticsHandler {
         @SubscribeEvent
         public void onEntitySpawn(EntityJoinLevelEvent event) {
@@ -76,7 +74,6 @@ public class TaczBodycamAddon {
                 }
                 Vec3 localUp = right.cross(look).normalize();
 
-                // Смещаем точку спавна пули в дуло оружия (вправо + вниз + вперед)
                 Vec3 barrelOffset = right.scale(0.24)
                         .add(localUp.scale(-0.16))
                         .add(look.scale(0.45));
@@ -87,7 +84,6 @@ public class TaczBodycamAddon {
                         projectile.getZ() + barrelOffset.z
                 );
 
-                // Если ствол еще не догнал камеру — корректируем вектор скорости пули по реальному углу ствола
                 if (Math.abs(gunYawOffset) > 0.1f || Math.abs(gunPitchOffset) > 0.1f) {
                     Vec3 vel = projectile.getDeltaMovement();
                     double speed = vel.length();
@@ -104,15 +100,15 @@ public class TaczBodycamAddon {
             }
         }
     }
-    // 2. НЕЗАВИСИМАЯ ФИЗИКА РУК (FREE AIM DEADZONE): руки живут отдельно и сильно отстают от экрана
     public static class ClientWeaponSwayHandler {
         private float prevYaw = 0f;
         private float prevPitch = 0f;
         private float aimTransition = 0f;
         private float walkBobTime = 0f;
 
+        // BeforeRenderHandEvent срабатывает ДО рендера моделей TACZ и двигает всю матрицу рук!
         @SubscribeEvent
-        public void onRenderHand(RenderHandEvent event) {
+        public void onBeforeRenderHand(BeforeRenderHandEvent event) {
             Minecraft mc = Minecraft.getInstance();
             Player player = mc.player;
             if (player == null) return;
@@ -126,8 +122,7 @@ public class TaczBodycamAddon {
             }
 
             boolean aiming = mc.options.keyUse.isDown() || player.isUsingItem();
-            // При прицеливании оружие быстро подтягивается к глазу, при отпускании — снова «отвязывается»
-            aimTransition = Mth.lerp(aiming ? 0.25f : 0.10f, aimTransition, aiming ? 1.0f : 0.0f);
+            aimTransition = Mth.lerp(aiming ? 0.28f : 0.10f, aimTransition, aiming ? 1.0f : 0.0f);
             float hipfireWeight = 1.0f - aimTransition;
 
             float pt = event.getPartialTick();
@@ -139,16 +134,15 @@ public class TaczBodycamAddon {
             prevYaw = currentYaw;
             prevPitch = currentPitch;
 
-            // Накапливаем отставание рук от поворота камеры (свободный ход до ±24° по горизонтали и ±18° по вертикали)
-            freeAimYaw = Mth.clamp(freeAimYaw + dYaw * 1.15f, -24.0f, 24.0f);
-            freeAimPitch = Mth.clamp(freeAimPitch + dPitch * 1.15f, -18.0f, 18.0f);
+            // Свободная зона: руки сильно отстают от поворота камеры (до ±26° по горизонтали, ±20° по вертикали)
+            freeAimYaw = Mth.clamp(freeAimYaw + dYaw * 1.25f, -26.0f, 26.0f);
+            freeAimPitch = Mth.clamp(freeAimPitch + dPitch * 1.25f, -20.0f, 20.0f);
 
-            // Очень медленное, тяжелое «дотягивание» рук к центру экрана (создает ощущение отдельной жизни рук)
-            float returnSpeed = aiming ? 0.30f : 0.032f;
+            // Медленное возвращение ствола к центру экрана
+            float returnSpeed = aiming ? 0.35f : 0.028f;
             freeAimYaw = Mth.lerp(returnSpeed, freeAimYaw, 0.0f);
             freeAimPitch = Mth.lerp(returnSpeed, freeAimPitch, 0.0f);
 
-            // Независимая раскачка рук при движении и дыхании
             double dx = player.getX() - player.xo;
             double dz = player.getZ() - player.zo;
             double speed = Math.sqrt(dx * dx + dz * dz);
@@ -158,23 +152,19 @@ public class TaczBodycamAddon {
             float swayY = Math.abs(Mth.sin(walkBobTime)) * (0.007f + (float) speed * 0.16f) * hipfireWeight;
 
             PoseStack pose = event.getPoseStack();
+            float freeScale = Mth.lerp(aimTransition, 1.0f, 0.04f);
 
-            // Положение оружия снизу правее от центра (как в Bodycam)
-            float bodycamOffsetX = 0.075f * hipfireWeight;
-            float bodycamOffsetY = -0.07f * hipfireWeight;
-
-            float freeScale = Mth.lerp(aimTransition, 1.0f, 0.06f);
-
-            // Смещаем и поворачиваем руки на накопленный угол отставания
+            // Позиция оружия снизу правее от центра при стрельбе от бедра (+0.08 вправо, -0.075 вниз)
             pose.translate(
-                    bodycamOffsetX - swayX - (freeAimYaw * 0.0068f * freeScale),
-                    bodycamOffsetY - swayY + (freeAimPitch * 0.0068f * freeScale),
+                    (0.08f * hipfireWeight) - swayX - (freeAimYaw * 0.0072f * freeScale),
+                    (-0.075f * hipfireWeight) - swayY + (freeAimPitch * 0.0072f * freeScale),
                     0.0f
             );
 
-            pose.mulPose(Axis.YP.rotationDegrees(-freeAimYaw * 1.05f * freeScale));
-            pose.mulPose(Axis.XP.rotationDegrees(-freeAimPitch * 1.05f * freeScale));
-            pose.mulPose(Axis.ZP.rotationDegrees((-4.0f * hipfireWeight) - (freeAimYaw * 0.48f * freeScale)));
+            // Разворот ствола и рук вслед за углом отставания
+            pose.mulPose(Axis.YP.rotationDegrees(-freeAimYaw * 1.15f * freeScale));
+            pose.mulPose(Axis.XP.rotationDegrees(-freeAimPitch * 1.15f * freeScale));
+            pose.mulPose(Axis.ZP.rotationDegrees((-4.5f * hipfireWeight) - (freeAimYaw * 0.52f * freeScale)));
         }
     }
 }
