@@ -29,7 +29,7 @@ import net.neoforged.neoforge.client.event.InputEvent;
 import net.neoforged.neoforge.client.event.RenderGuiEvent;
 import net.neoforged.neoforge.client.event.RenderGuiLayerEvent;
 import net.neoforged.neoforge.client.gui.VanillaGuiLayers;
-import net.neoforged.neoforge.common.NeoForge;
+import net.neoforged.neoforged.common.NeoForge;
 import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
 import net.neoforged.neoforge.event.tick.PlayerTickEvent;
 import org.joml.Matrix4f;
@@ -51,9 +51,8 @@ public class TaczBodycamAddon {
     public static final String MOD_ID = "tacz_bodycam_gunplay";
     private static final Random RANDOM = new Random();
 
-    // Единые константы угла стойки от бедра: гарантируют 100% совпадение оси ствола, точки прицела и полета пуль
-    private static final float STANCE_YAW_DEG = -1.2f;   // Отрицательный = ствол смотрит чуть правее (параллельно центру)
-    private static final float STANCE_PITCH_DEG = -1.5f; // Отрицательный = ствол смотрит чуть вверх от нижней позиции
+    private static final float STANCE_YAW_DEG = -1.2f;
+    private static final float STANCE_PITCH_DEG = -1.5f;
 
     public static class AimState {
         public float freeYaw = 0f;
@@ -121,8 +120,24 @@ public class TaczBodycamAddon {
             return false;
         }
     }
+
+    // Точная проверка прицеливания (ADS) для сервера и клиента через официальный API TACZ
+    public static boolean isAimingTacz(LivingEntity entity) {
+        if (entity == null) return false;
+        boolean aiming = entity.isUsingItem();
+        try {
+            IGunOperator op = IGunOperator.fromLivingEntity(entity);
+            if (op != null && (op.getSynIsAiming() || op.getSynAimingProgress() > 0.15f)) {
+                aiming = true;
+            }
+        } catch (Throwable ignored) {
+        }
+        if (entity instanceof Player p && p.level().isClientSide) {
+            aiming = aiming || Minecraft.getInstance().options.keyUse.isDown();
+        }
+        return aiming;
+    }
     public static Vec3[] computeBarrelRay(LivingEntity shooter, float yawOffset, float pitchOffset) {
-        // Угол луча строго синхронизирован с углом 3D-модели оружия (STANCE_YAW_DEG и STANCE_PITCH_DEG)
         float barrelYaw = shooter.getYHeadRot() + yawOffset - STANCE_YAW_DEG;
         float barrelPitch = shooter.getXRot() + pitchOffset + STANCE_PITCH_DEG;
 
@@ -136,10 +151,9 @@ public class TaczBodycamAddon {
         }
         Vec3 localUp = right.cross(barrelDir).normalize();
 
-        // Позиция дула в пространстве: чуть правее центра (0.11) и ниже глаз (-0.15)
         Vec3 barrelPos = shooter.getEyePosition()
-                .add(right.scale(0.11))
-                .add(localUp.scale(-0.15))
+                .add(right.scale(0.09))
+                .add(localUp.scale(-0.17))
                 .add(barrelDir.scale(0.55));
 
         return new Vec3[]{barrelPos, barrelDir};
@@ -170,14 +184,11 @@ public class TaczBodycamAddon {
             state.prevYaw = yaw;
             state.prevPitch = pitch;
 
-            boolean aiming = player.isUsingItem();
-            if (player.level().isClientSide) {
-                aiming = aiming || Minecraft.getInstance().options.keyUse.isDown();
-            }
+            boolean aiming = isAimingTacz(player);
 
             if (aiming) {
-                state.freeYaw = Mth.lerp(0.45f, state.freeYaw, 0f);
-                state.freePitch = Mth.lerp(0.45f, state.freePitch, 0f);
+                state.freeYaw = 0f;
+                state.freePitch = 0f;
             } else {
                 state.freeYaw = Mth.clamp(state.freeYaw - dYaw * 0.72f, -13.0f, 13.0f);
                 state.freePitch = Mth.clamp(state.freePitch - dPitch * 0.72f, -10.0f, 10.0f);
@@ -199,44 +210,48 @@ public class TaczBodycamAddon {
             if (!(owner instanceof LivingEntity shooter)) return;
             if (!isTaczGun(shooter.getMainHandItem())) return;
 
-            boolean isAiming = shooter.isUsingItem();
+            // Если игрок в прицеле (ADS) — не трогаем пулю, она летит строго в центр коллиматора/прицела!
+            boolean isAiming = isAimingTacz(shooter);
+            if (isAiming) {
+                if (shooter instanceof Player p && p.level().isClientSide) {
+                    clientRecoilPitch = Mth.clamp(clientRecoilPitch - 0.55f, -4.0f, 0.0f);
+                    clientRecoilKickZ = Mth.clamp(clientRecoilKickZ + 0.01f, 0.0f, 0.03f);
+                }
+                return;
+            }
+
             float gunYawOffset = 0f;
             float gunPitchOffset = 0f;
 
             if (shooter instanceof Player p) {
                 if (p.level().isClientSide) {
-                    isAiming = isAiming || Minecraft.getInstance().options.keyUse.isDown();
                     gunYawOffset = clientFreeYaw + clientRecoilYaw;
                     gunPitchOffset = clientFreePitch + clientRecoilPitch;
 
-                    float kickMult = isAiming ? 0.25f : 1.0f;
-                    clientRecoilPitch = Mth.clamp(clientRecoilPitch - (2.4f + RANDOM.nextFloat() * 1.4f) * kickMult, -16.0f, 0.0f);
-                    clientRecoilYaw = Mth.clamp(clientRecoilYaw + (RANDOM.nextFloat() - 0.5f) * 2.2f * kickMult, -8.0f, 8.0f);
-                    clientRecoilKickZ = Mth.clamp(clientRecoilKickZ + 0.032f * kickMult, 0.0f, 0.09f);
+                    clientRecoilPitch = Mth.clamp(clientRecoilPitch - (2.4f + RANDOM.nextFloat() * 1.4f), -16.0f, 0.0f);
+                    clientRecoilYaw = Mth.clamp(clientRecoilYaw + (RANDOM.nextFloat() - 0.5f) * 2.2f, -8.0f, 8.0f);
+                    clientRecoilKickZ = Mth.clamp(clientRecoilKickZ + 0.032f, 0.0f, 0.09f);
                 } else {
                     AimState serverState = AIM_STATES.get(p.getUUID());
                     if (serverState != null) {
                         gunYawOffset = serverState.freeYaw + serverState.recoilYaw;
                         gunPitchOffset = serverState.freePitch + serverState.recoilPitch;
 
-                        float kickMult = isAiming ? 0.25f : 1.0f;
-                        serverState.recoilPitch = Mth.clamp(serverState.recoilPitch - (2.4f + RANDOM.nextFloat() * 1.4f) * kickMult, -16.0f, 0.0f);
-                        serverState.recoilYaw = Mth.clamp(serverState.recoilYaw + (RANDOM.nextFloat() - 0.5f) * 2.2f * kickMult, -8.0f, 8.0f);
+                        serverState.recoilPitch = Mth.clamp(serverState.recoilPitch - (2.4f + RANDOM.nextFloat() * 1.4f), -16.0f, 0.0f);
+                        serverState.recoilYaw = Mth.clamp(serverState.recoilYaw + (RANDOM.nextFloat() - 0.5f) * 2.2f, -8.0f, 8.0f);
                     }
                 }
             }
 
-            if (!isAiming) {
-                Vec3[] ray = computeBarrelRay(shooter, gunYawOffset, gunPitchOffset);
-                Vec3 barrelPos = ray[0];
-                Vec3 barrelDir = ray[1];
+            Vec3[] ray = computeBarrelRay(shooter, gunYawOffset, gunPitchOffset);
+            Vec3 barrelPos = ray[0];
+            Vec3 barrelDir = ray[1];
 
-                projectile.setPos(barrelPos.x, barrelPos.y, barrelPos.z);
+            projectile.setPos(barrelPos.x, barrelPos.y, barrelPos.z);
 
-                double speed = projectile.getDeltaMovement().length();
-                if (speed > 0.01) {
-                    projectile.shoot(barrelDir.x, barrelDir.y, barrelDir.z, (float) speed, 0.0f);
-                }
+            double speed = projectile.getDeltaMovement().length();
+            if (speed > 0.01) {
+                projectile.shoot(barrelDir.x, barrelDir.y, barrelDir.z, (float) speed, 0.0f);
             }
         }
     }
@@ -374,8 +389,7 @@ public class TaczBodycamAddon {
             return;
         }
 
-        Minecraft mc = Minecraft.getInstance();
-        boolean aiming = mc.options.keyUse.isDown() || player.isUsingItem();
+        boolean aiming = isAimingTacz(player);
         aimTransition = Mth.lerp(aiming ? 0.30f : 0.14f, aimTransition, aiming ? 1.0f : 0.0f);
         float hipfireWeight = 1.0f - aimTransition;
 
@@ -411,14 +425,12 @@ public class TaczBodycamAddon {
         float totalYaw = clientFreeYaw + clientRecoilYaw;
         float totalPitch = clientFreePitch + clientRecoilPitch;
 
-        // Позиция снизу чуть правее центра, выдвинута вперед от камеры (-0.085 по Z)
         pose.translate(
                 (-0.032f * hipfireWeight) - swayX - (totalYaw * 0.0052f * freeScale),
                 (-0.068f * hipfireWeight) - swayY + (totalPitch * 0.0052f * freeScale) - (clientRecoilPitch * 0.0035f),
                 (-0.085f * hipfireWeight) + clientRecoilKickZ
         );
 
-        // Угол 3D-модели использует те же самые STANCE_YAW_DEG (-1.2°) и STANCE_PITCH_DEG (-1.5°), что и луч точки прицела!
         pose.mulPose(Axis.YP.rotationDegrees((STANCE_YAW_DEG * hipfireWeight) - (totalYaw * 0.95f * freeScale)));
         pose.mulPose(Axis.XP.rotationDegrees((STANCE_PITCH_DEG * hipfireWeight) - (totalPitch * 1.15f)));
         pose.mulPose(Axis.ZP.rotationDegrees((2.2f * hipfireWeight) - (totalYaw * 0.42f * freeScale)));
