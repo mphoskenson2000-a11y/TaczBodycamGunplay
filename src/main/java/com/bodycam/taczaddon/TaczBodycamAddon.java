@@ -57,7 +57,7 @@ public class TaczBodycamAddon {
     private static float clientPrevYaw = 0f;
     private static float clientPrevPitch = 0f;
     private static float aimTransition = 0f;
-    private static float dotHideFade = 0f; // 0 = точка видна, 1 = плавно скрыта (перезарядка / осмотр / бег)
+    private static float dotHideFade = 0f;
     private static long inspectHideUntil = 0L;
     private static float walkBobTime = 0f;
 
@@ -77,7 +77,6 @@ public class TaczBodycamAddon {
         return id != null && id.getNamespace().equals("tacz");
     }
 
-    // Проверка перезарядки через официальный IGunOperator из TACZ
     public static boolean isReloadingTacz(LivingEntity entity) {
         if (entity == null) return false;
         try {
@@ -191,7 +190,6 @@ public class TaczBodycamAddon {
             }
         }
     }
-
     public static class DynamicCrosshairRenderer {
         @SubscribeEvent
         public void onKeyInput(InputEvent.Key event) {
@@ -199,11 +197,9 @@ public class TaczBodycamAddon {
             if (mc.player == null || mc.screen != null) return;
             if (!isTaczGun(mc.player.getMainHandItem())) return;
 
-            // Клавиша осмотра оружия в TACZ (по умолчанию H) — плавно прячем точку на время анимации осмотра
             if (event.getKey() == GLFW.GLFW_KEY_H && event.getAction() == GLFW.GLFW_PRESS) {
                 inspectHideUntil = System.currentTimeMillis() + 3600L;
             }
-            // Если игрок нажал выстрел или прицел — прерываем скрытие от осмотра и сразу возвращаем точку
             if (mc.options.keyAttack.isDown() || mc.options.keyUse.isDown()) {
                 inspectHideUntil = 0L;
             }
@@ -228,7 +224,6 @@ public class TaczBodycamAddon {
                 return;
             }
 
-            // Прячем точку при перезарядке, осмотре оружия (H), прицеливании (ПКМ) или открытом меню
             boolean reloading = isReloadingTacz(player);
             boolean inspecting = System.currentTimeMillis() < inspectHideUntil;
             boolean shouldHide = reloading || inspecting || (aimTransition > 0.5f) || (mc.screen != null);
@@ -337,15 +332,15 @@ public class TaczBodycamAddon {
 
         float freeScale = Mth.lerp(aimTransition, 1.0f, 0.04f);
 
+        // Исправленные знаки: при повороте вправо ствол смещается и поворачивается влево (отстает), а затем догоняет
         pose.translate(
-                (0.068f * hipfireWeight) - swayX + (clientFreeYaw * 0.0052f * freeScale),
-                (-0.062f * hipfireWeight) - swayY - (clientFreePitch * 0.0052f * freeScale),
+                (0.068f * hipfireWeight) - swayX - (clientFreeYaw * 0.0052f * freeScale),
+                (-0.062f * hipfireWeight) - swayY + (clientFreePitch * 0.0052f * freeScale),
                 0.0f
         );
 
-        pose.mulPose(Axis.YP.rotationDegrees(clientFreeYaw * 0.95f * freeScale));
-        pose.mulPose(Axis.XP.rotationDegrees(clientFreePitch * 0.95f * freeScale));
-        pose.mulPose(Axis.ZP.rotationDegrees((-3.8f * hipfireWeight) + (clientFreeYaw * 0.42f * freeScale)));
+        pose.mulPose(Axis.YP.rotationDegrees(-clientFreeYaw * 0.95f * freeScale));
+        pose.mulPose(Axis.XP.rotationDegrees(-clientFreePitch * 0.95f * freeScale));
+        pose.mulPose(Axis.ZP.rotationDegrees((-3.8f * hipfireWeight) - (clientFreeYaw * 0.42f * freeScale)));
     }
 }
-
