@@ -4,7 +4,8 @@
   "package": "com.bodycam.taczaddon.mixin",
   "compatibilityLevel": "JAVA_21",
   "client": [
-    "ItemInHandRendererMixin"
+    "ItemInHandRendererMixin",
+    "TaczCrosshairMixin"
   ],
   "injectors": {
     "defaultRequire": 1
