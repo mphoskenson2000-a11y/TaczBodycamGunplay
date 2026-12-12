@@ -29,7 +29,7 @@ import net.neoforged.neoforge.client.event.InputEvent;
 import net.neoforged.neoforge.client.event.RenderGuiEvent;
 import net.neoforged.neoforge.client.event.RenderGuiLayerEvent;
 import net.neoforged.neoforge.client.gui.VanillaGuiLayers;
-import net.neoforged.neoforged.common.NeoForge;
+import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
 import net.neoforged.neoforge.event.tick.PlayerTickEvent;
 import org.joml.Matrix4f;
@@ -121,14 +121,25 @@ public class TaczBodycamAddon {
         }
     }
 
-    // Точная проверка прицеливания (ADS) для сервера и клиента через официальный API TACZ
+    // Безопасная проверка прицеливания (ADS) для сервера и клиента через Reflection + API TACZ
     public static boolean isAimingTacz(LivingEntity entity) {
         if (entity == null) return false;
         boolean aiming = entity.isUsingItem();
         try {
             IGunOperator op = IGunOperator.fromLivingEntity(entity);
-            if (op != null && (op.getSynIsAiming() || op.getSynAimingProgress() > 0.15f)) {
-                aiming = true;
+            if (op != null) {
+                for (Method m : op.getClass().getMethods()) {
+                    if (m.getParameterCount() == 0) {
+                        String name = m.getName();
+                        if (name.equals("getSynIsAiming") || name.equals("isAiming")) {
+                            Object res = m.invoke(op);
+                            if (res instanceof Boolean b && b) aiming = true;
+                        } else if (name.equals("getSynAimingProgress") || name.equals("getAimingProgress")) {
+                            Object res = m.invoke(op);
+                            if (res instanceof Float f && f > 0.15f) aiming = true;
+                        }
+                    }
+                }
             }
         } catch (Throwable ignored) {
         }
@@ -210,7 +221,6 @@ public class TaczBodycamAddon {
             if (!(owner instanceof LivingEntity shooter)) return;
             if (!isTaczGun(shooter.getMainHandItem())) return;
 
-            // Если игрок в прицеле (ADS) — не трогаем пулю, она летит строго в центр коллиматора/прицела!
             boolean isAiming = isAimingTacz(shooter);
             if (isAiming) {
                 if (shooter instanceof Player p && p.level().isClientSide) {
