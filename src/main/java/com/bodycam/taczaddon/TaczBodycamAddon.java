@@ -118,8 +118,9 @@ public class TaczBodycamAddon {
         }
     }
     public static Vec3[] computeBarrelRay(LivingEntity shooter, float yawOffset, float pitchOffset) {
-        float barrelYaw = shooter.getYHeadRot() + yawOffset + 1.1f;
-        float barrelPitch = shooter.getXRot() + pitchOffset - 0.6f;
+        // Ствол смещен почти к центру груди (как в Bodycam / Lost Front)
+        float barrelYaw = shooter.getYHeadRot() + yawOffset + 0.45f;
+        float barrelPitch = shooter.getXRot() + pitchOffset - 0.9f;
 
         Vec3 barrelDir = Vec3.directionFromRotation(barrelPitch, barrelYaw).normalize();
         Vec3 up = new Vec3(0, 1, 0);
@@ -131,9 +132,10 @@ public class TaczBodycamAddon {
         }
         Vec3 localUp = right.cross(barrelDir).normalize();
 
+        // Позиция дула: чуть правее центра (0.09) и ниже камеры (-0.17)
         Vec3 barrelPos = shooter.getEyePosition()
-                .add(right.scale(0.20))
-                .add(localUp.scale(-0.14))
+                .add(right.scale(0.09))
+                .add(localUp.scale(-0.17))
                 .add(barrelDir.scale(0.55));
 
         return new Vec3[]{barrelPos, barrelDir};
@@ -405,14 +407,16 @@ public class TaczBodycamAddon {
         float totalYaw = clientFreeYaw + clientRecoilYaw;
         float totalPitch = clientFreePitch + clientRecoilPitch;
 
+        // Позиция как в Bodycam / Lost Front: снизу (-0.088f) и сдвинуто влево ближе к центру груди (-0.068f)
         pose.translate(
-                (0.068f * hipfireWeight) - swayX - (totalYaw * 0.0052f * freeScale),
-                (-0.062f * hipfireWeight) - swayY + (totalPitch * 0.0052f * freeScale) - (clientRecoilPitch * 0.0035f),
-                clientRecoilKickZ
+                (-0.068f * hipfireWeight) - swayX - (totalYaw * 0.0052f * freeScale),
+                (-0.088f * hipfireWeight) - swayY + (totalPitch * 0.0052f * freeScale) - (clientRecoilPitch * 0.0035f),
+                (-0.025f * hipfireWeight) + clientRecoilKickZ
         );
 
-        pose.mulPose(Axis.YP.rotationDegrees(-totalYaw * 0.95f * freeScale));
-        pose.mulPose(Axis.XP.rotationDegrees(-totalPitch * 1.15f));
-        pose.mulPose(Axis.ZP.rotationDegrees((-3.8f * hipfireWeight) - (totalYaw * 0.42f * freeScale)));
+        // Легкий разворот ствола внутрь к центру (+4.5° по Y) и тактический наклон (+6.5° по Z)
+        pose.mulPose(Axis.YP.rotationDegrees((4.5f * hipfireWeight) - (totalYaw * 0.95f * freeScale)));
+        pose.mulPose(Axis.XP.rotationDegrees((-2.5f * hipfireWeight) - (totalPitch * 1.15f)));
+        pose.mulPose(Axis.ZP.rotationDegrees((6.5f * hipfireWeight) - (totalYaw * 0.42f * freeScale)));
     }
 }
