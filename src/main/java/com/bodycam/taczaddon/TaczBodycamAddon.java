@@ -23,6 +23,7 @@ import net.neoforged.bus.api.IEventBus;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.loading.FMLEnvironment;
+import net.neoforged.fml.loading.FMLPaths;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.InputEvent;
 import net.neoforged.neoforge.client.event.RenderGuiEvent;
@@ -37,6 +38,9 @@ import org.lwjgl.glfw.GLFW;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -71,7 +75,23 @@ public class TaczBodycamAddon {
     public TaczBodycamAddon(IEventBus modEventBus) {
         NeoForge.EVENT_BUS.register(new BallisticsAndTickHandler());
         if (FMLEnvironment.dist == Dist.CLIENT) {
+            forceDisableTaczCrosshairInFile();
             NeoForge.EVENT_BUS.register(new DynamicCrosshairRenderer());
+        }
+    }
+
+    // Автоматически прописывает CrosshairType = "NONE" в файл конфига TACZ у всех игроков сборки
+    private static void forceDisableTaczCrosshairInFile() {
+        try {
+            Path configPath = FMLPaths.CONFIGDIR.get().resolve("tacz").resolve("tacz-client.toml");
+            if (Files.exists(configPath)) {
+                String content = Files.readString(configPath, StandardCharsets.UTF_8);
+                String updated = content.replaceAll("(?i)(CrosshairType\\s*=\\s*\")[A-Z_]+(\")", "$1NONE$2");
+                if (!content.equals(updated)) {
+                    Files.writeString(configPath, updated, StandardCharsets.UTF_8);
+                }
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -199,6 +219,7 @@ public class TaczBodycamAddon {
         public void onClientTick(ClientTickEvent.Post event) {
             if (taczCrosshairDisabled) return;
             try {
+                forceDisableTaczCrosshairInFile();
                 Class<?> cfgClass = Class.forName("com.tacz.guns.config.client.RenderConfig");
                 Field field = cfgClass.getDeclaredField("CROSSHAIR_TYPE");
                 Object configValue = field.get(null);
