@@ -31,6 +31,7 @@ import net.neoforged.neoforge.client.event.RenderGuiLayerEvent;
 import net.neoforged.neoforge.client.gui.VanillaGuiLayers;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
+import net.neoforged.neoforge.event.entity.player.PlayerEvent;
 import net.neoforged.neoforge.event.tick.PlayerTickEvent;
 import org.joml.Matrix4f;
 import org.joml.Vector4f;
@@ -66,42 +67,10 @@ public class TaczBodycamAddon {
 
     private static final Map<UUID, AimState> AIM_STATES = new ConcurrentHashMap<>();
 
-    public static float clientFreeYaw = 0f;
-    public static float clientFreePitch = 0f;
-    public static float clientRecoilYaw = 0f;
-    public static float clientRecoilPitch = 0f;
-    public static float clientRecoilKickZ = 0f;
-
-    private static float clientPrevYaw = 0f;
-    private static float clientPrevPitch = 0f;
-    private static float aimTransition = 0f;
-    private static float dotHideFade = 0f;
-    private static long inspectHideUntil = 0L;
-    private static float walkBobTime = 0f;
-
-    private static float smoothCrosshairX = -1f;
-    private static float smoothCrosshairY = -1f;
-    private static boolean taczCrosshairDisabled = false;
-
     public TaczBodycamAddon(IEventBus modEventBus) {
-        NeoForge.EVENT_BUS.register(new BallisticsAndTickHandler());
+        NeoForge.EVENT_BUS.register(new ServerBallisticsHandler());
         if (FMLEnvironment.dist == Dist.CLIENT) {
-            forceDisableTaczCrosshairInFile();
-            NeoForge.EVENT_BUS.register(new DynamicCrosshairRenderer());
-        }
-    }
-
-    private static void forceDisableTaczCrosshairInFile() {
-        try {
-            Path configPath = FMLPaths.CONFIGDIR.get().resolve("tacz").resolve("tacz-client.toml");
-            if (Files.exists(configPath)) {
-                String content = Files.readString(configPath, StandardCharsets.UTF_8);
-                String updated = content.replaceAll("(?i)(CrosshairType\\s*=\\s*\")[A-Z_]+(\")", "$1NONE$2");
-                if (!content.equals(updated)) {
-                    Files.writeString(configPath, updated, StandardCharsets.UTF_8);
-                }
-            }
-        } catch (Throwable ignored) {
+            ClientOnlyHandler.init();
         }
     }
 
@@ -121,8 +90,7 @@ public class TaczBodycamAddon {
         }
     }
 
-    // Безопасная проверка прицеливания (ADS) для сервера и клиента через Reflection + API TACZ
-    public static boolean isAimingTacz(LivingEntity entity) {
+    public static boolean isAimingShared(LivingEntity entity) {
         if (entity == null) return false;
         boolean aiming = entity.isUsingItem();
         try {
@@ -143,11 +111,9 @@ public class TaczBodycamAddon {
             }
         } catch (Throwable ignored) {
         }
-        if (entity instanceof Player p && p.level().isClientSide) {
-            aiming = aiming || Minecraft.getInstance().options.keyUse.isDown();
-        }
         return aiming;
     }
+
     public static Vec3[] computeBarrelRay(LivingEntity shooter, float yawOffset, float pitchOffset) {
         float barrelYaw = shooter.getYHeadRot() + yawOffset - STANCE_YAW_DEG;
         float barrelPitch = shooter.getXRot() + pitchOffset + STANCE_PITCH_DEG;
@@ -170,12 +136,25 @@ public class TaczBodycamAddon {
         return new Vec3[]{barrelPos, barrelDir};
     }
 
-    public static class BallisticsAndTickHandler {
+    public static void applyWeaponFreeAim(PoseStack pose, Player player, float pt) {
+        if (FMLEnvironment.dist == Dist.CLIENT) {
+            ClientOnlyHandler.applyWeaponFreeAim(pose, player, pt);
+        }
+    }
+    public static class ServerBallisticsHandler {
+        @SubscribeEvent
+        public void onPlayerLogout(PlayerEvent.PlayerLoggedOutEvent event) {
+            if (event.getEntity() != null) {
+                AIM_STATES.remove(event.getEntity().getUUID());
+            }
+        }
+
         @SubscribeEvent
         public void onPlayerTick(PlayerTickEvent.Post event) {
             Player player = event.getEntity();
-            AimState state = AIM_STATES.computeIfAbsent(player.getUUID(), id -> new AimState());
+            if (player.level().isClientSide) return;
 
+            AimState state = AIM_STATES.computeIfAbsent(player.getUUID(), id -> new AimState());
             float yaw = player.getYHeadRot();
             float pitch = player.getXRot();
 
@@ -195,9 +174,7 @@ public class TaczBodycamAddon {
             state.prevYaw = yaw;
             state.prevPitch = pitch;
 
-            boolean aiming = isAimingTacz(player);
-
-            if (aiming) {
+            if (isAimingShared(player)) {
                 state.freeYaw = 0f;
                 state.freePitch = 0f;
             } else {
@@ -214,6 +191,8 @@ public class TaczBodycamAddon {
 
         @SubscribeEvent
         public void onEntitySpawn(EntityJoinLevelEvent event) {
+            if (event.getLevel().isClientSide) return;
+
             Entity entity = event.getEntity();
             if (!(entity instanceof Projectile projectile)) return;
 
@@ -221,35 +200,19 @@ public class TaczBodycamAddon {
             if (!(owner instanceof LivingEntity shooter)) return;
             if (!isTaczGun(shooter.getMainHandItem())) return;
 
-            boolean isAiming = isAimingTacz(shooter);
-            if (isAiming) {
-                if (shooter instanceof Player p && p.level().isClientSide) {
-                    clientRecoilPitch = Mth.clamp(clientRecoilPitch - 0.55f, -4.0f, 0.0f);
-                    clientRecoilKickZ = Mth.clamp(clientRecoilKickZ + 0.01f, 0.0f, 0.03f);
-                }
-                return;
-            }
+            if (isAimingShared(shooter)) return;
 
             float gunYawOffset = 0f;
             float gunPitchOffset = 0f;
 
             if (shooter instanceof Player p) {
-                if (p.level().isClientSide) {
-                    gunYawOffset = clientFreeYaw + clientRecoilYaw;
-                    gunPitchOffset = clientFreePitch + clientRecoilPitch;
+                AimState serverState = AIM_STATES.get(p.getUUID());
+                if (serverState != null) {
+                    gunYawOffset = serverState.freeYaw + serverState.recoilYaw;
+                    gunPitchOffset = serverState.freePitch + serverState.recoilPitch;
 
-                    clientRecoilPitch = Mth.clamp(clientRecoilPitch - (2.4f + RANDOM.nextFloat() * 1.4f), -16.0f, 0.0f);
-                    clientRecoilYaw = Mth.clamp(clientRecoilYaw + (RANDOM.nextFloat() - 0.5f) * 2.2f, -8.0f, 8.0f);
-                    clientRecoilKickZ = Mth.clamp(clientRecoilKickZ + 0.032f, 0.0f, 0.09f);
-                } else {
-                    AimState serverState = AIM_STATES.get(p.getUUID());
-                    if (serverState != null) {
-                        gunYawOffset = serverState.freeYaw + serverState.recoilYaw;
-                        gunPitchOffset = serverState.freePitch + serverState.recoilPitch;
-
-                        serverState.recoilPitch = Mth.clamp(serverState.recoilPitch - (2.4f + RANDOM.nextFloat() * 1.4f), -16.0f, 0.0f);
-                        serverState.recoilYaw = Mth.clamp(serverState.recoilYaw + (RANDOM.nextFloat() - 0.5f) * 2.2f, -8.0f, 8.0f);
-                    }
+                    serverState.recoilPitch = Mth.clamp(serverState.recoilPitch - (2.4f + RANDOM.nextFloat() * 1.4f), -16.0f, 0.0f);
+                    serverState.recoilYaw = Mth.clamp(serverState.recoilYaw + (RANDOM.nextFloat() - 0.5f) * 2.2f, -8.0f, 8.0f);
                 }
             }
 
@@ -265,7 +228,73 @@ public class TaczBodycamAddon {
             }
         }
     }
-    public static class DynamicCrosshairRenderer {
+    public static class ClientOnlyHandler {
+        private static float clientFreeYaw = 0f;
+        private static float clientFreePitch = 0f;
+        private static float clientRecoilYaw = 0f;
+        private static float clientRecoilPitch = 0f;
+        private static float clientRecoilKickZ = 0f;
+
+        private static float clientPrevYaw = 0f;
+        private static float clientPrevPitch = 0f;
+        private static float aimTransition = 0f;
+        private static float dotHideFade = 0f;
+        private static long inspectHideUntil = 0L;
+        private static float walkBobTime = 0f;
+
+        private static float smoothCrosshairX = -1f;
+        private static float smoothCrosshairY = -1f;
+        private static boolean taczCrosshairDisabled = false;
+
+        public static void init() {
+            forceDisableTaczCrosshairInFile();
+            NeoForge.EVENT_BUS.register(new ClientOnlyHandler());
+        }
+
+        private static void forceDisableTaczCrosshairInFile() {
+            try {
+                Path configPath = FMLPaths.CONFIGDIR.get().resolve("tacz").resolve("tacz-client.toml");
+                if (Files.exists(configPath)) {
+                    String content = Files.readString(configPath, StandardCharsets.UTF_8);
+                    String updated = content.replaceAll("(?i)(CrosshairType\\s*=\\s*\")[A-Z_]+(\")", "$1NONE$2");
+                    if (!content.equals(updated)) {
+                        Files.writeString(configPath, updated, StandardCharsets.UTF_8);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        private static boolean isClientAiming(Player player) {
+            return isAimingShared(player) || Minecraft.getInstance().options.keyUse.isDown();
+        }
+
+        @SubscribeEvent
+        public void onClientProjectileSpawn(EntityJoinLevelEvent event) {
+            if (!event.getLevel().isClientSide) return;
+            if (!(event.getEntity() instanceof Projectile projectile)) return;
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.player == null || projectile.getOwner() != mc.player) return;
+            if (!isTaczGun(mc.player.getMainHandItem())) return;
+
+            boolean aiming = isClientAiming(mc.player);
+            if (aiming) {
+                clientRecoilPitch = Mth.clamp(clientRecoilPitch - 0.55f, -4.0f, 0.0f);
+                clientRecoilKickZ = Mth.clamp(clientRecoilKickZ + 0.01f, 0.0f, 0.03f);
+            } else {
+                Vec3[] ray = computeBarrelRay(mc.player, clientFreeYaw + clientRecoilYaw, clientFreePitch + clientRecoilPitch);
+                projectile.setPos(ray[0].x, ray[0].y, ray[0].z);
+                double speed = projectile.getDeltaMovement().length();
+                if (speed > 0.01) {
+                    projectile.shoot(ray[1].x, ray[1].y, ray[1].z, (float) speed, 0.0f);
+                }
+
+                clientRecoilPitch = Mth.clamp(clientRecoilPitch - (2.4f + RANDOM.nextFloat() * 1.4f), -16.0f, 0.0f);
+                clientRecoilYaw = Mth.clamp(clientRecoilYaw + (RANDOM.nextFloat() - 0.5f) * 2.2f, -8.0f, 8.0f);
+                clientRecoilKickZ = Mth.clamp(clientRecoilKickZ + 0.032f, 0.0f, 0.09f);
+            }
+        }
+
         @SubscribeEvent
         public void onClientTick(ClientTickEvent.Post event) {
             if (taczCrosshairDisabled) return;
@@ -306,7 +335,6 @@ public class TaczBodycamAddon {
                 event.setCanceled(true);
             }
         }
-
         @SubscribeEvent
         public void onRenderGuiPost(RenderGuiEvent.Post event) {
             Minecraft mc = Minecraft.getInstance();
@@ -383,66 +411,66 @@ public class TaczBodycamAddon {
             gui.fill(cx - 1, cy - 1, cx + 2, cy + 2, (bgAlpha << 24));
             gui.fill(cx, cy, cx + 1, cy + 1, (dotAlpha << 24) | 0x00D8D8D8);
         }
-    }
 
-    public static void applyWeaponFreeAim(PoseStack pose, Player player, float pt) {
-        if (player == null) return;
+        public static void applyWeaponFreeAim(PoseStack pose, Player player, float pt) {
+            if (player == null) return;
 
-        ItemStack mainHand = player.getMainHandItem();
-        if (!isTaczGun(mainHand)) {
-            clientFreeYaw = 0f;
-            clientFreePitch = 0f;
-            clientRecoilYaw = 0f;
-            clientRecoilPitch = 0f;
-            clientRecoilKickZ = 0f;
-            aimTransition = 0f;
-            return;
+            ItemStack mainHand = player.getMainHandItem();
+            if (!isTaczGun(mainHand)) {
+                clientFreeYaw = 0f;
+                clientFreePitch = 0f;
+                clientRecoilYaw = 0f;
+                clientRecoilPitch = 0f;
+                clientRecoilKickZ = 0f;
+                aimTransition = 0f;
+                return;
+            }
+
+            boolean aiming = isClientAiming(player);
+            aimTransition = Mth.lerp(aiming ? 0.30f : 0.14f, aimTransition, aiming ? 1.0f : 0.0f);
+            float hipfireWeight = 1.0f - aimTransition;
+
+            float currentYaw = player.getViewYRot(pt);
+            float currentPitch = player.getViewXRot(pt);
+
+            float dYaw = Mth.wrapDegrees(currentYaw - clientPrevYaw);
+            float dPitch = currentPitch - clientPrevPitch;
+            clientPrevYaw = currentYaw;
+            clientPrevPitch = currentPitch;
+
+            clientFreeYaw = Mth.clamp(clientFreeYaw - dYaw * 0.72f, -13.0f, 13.0f);
+            clientFreePitch = Mth.clamp(clientFreePitch - dPitch * 0.72f, -10.0f, 10.0f);
+
+            float returnSpeed = aiming ? 0.38f : 0.085f;
+            clientFreeYaw = Mth.lerp(returnSpeed, clientFreeYaw, 0.0f);
+            clientFreePitch = Mth.lerp(returnSpeed, clientFreePitch, 0.0f);
+
+            clientRecoilYaw = Mth.lerp(0.11f, clientRecoilYaw, 0.0f);
+            clientRecoilPitch = Mth.lerp(0.11f, clientRecoilPitch, 0.0f);
+            clientRecoilKickZ = Mth.lerp(0.16f, clientRecoilKickZ, 0.0f);
+
+            double dx = player.getX() - player.xo;
+            double dz = player.getZ() - player.zo;
+            double speed = Math.sqrt(dx * dx + dz * dz);
+            walkBobTime += (player.isSprinting() ? 0.16f : 0.10f) * (speed > 0.01 ? 1.0f : 0.25f);
+
+            float swayX = Mth.cos(walkBobTime) * (0.006f + (float) speed * 0.14f) * hipfireWeight;
+            float swayY = Math.abs(Mth.sin(walkBobTime)) * (0.005f + (float) speed * 0.12f) * hipfireWeight;
+
+            float freeScale = Mth.lerp(aimTransition, 1.0f, 0.04f);
+
+            float totalYaw = clientFreeYaw + clientRecoilYaw;
+            float totalPitch = clientFreePitch + clientRecoilPitch;
+
+            pose.translate(
+                    (-0.032f * hipfireWeight) - swayX - (totalYaw * 0.0052f * freeScale),
+                    (-0.068f * hipfireWeight) - swayY + (totalPitch * 0.0052f * freeScale) - (clientRecoilPitch * 0.0035f),
+                    (-0.085f * hipfireWeight) + clientRecoilKickZ
+            );
+
+            pose.mulPose(Axis.YP.rotationDegrees((STANCE_YAW_DEG * hipfireWeight) - (totalYaw * 0.95f * freeScale)));
+            pose.mulPose(Axis.XP.rotationDegrees((STANCE_PITCH_DEG * hipfireWeight) - (totalPitch * 1.15f)));
+            pose.mulPose(Axis.ZP.rotationDegrees((2.2f * hipfireWeight) - (totalYaw * 0.42f * freeScale)));
         }
-
-        boolean aiming = isAimingTacz(player);
-        aimTransition = Mth.lerp(aiming ? 0.30f : 0.14f, aimTransition, aiming ? 1.0f : 0.0f);
-        float hipfireWeight = 1.0f - aimTransition;
-
-        float currentYaw = player.getViewYRot(pt);
-        float currentPitch = player.getViewXRot(pt);
-
-        float dYaw = Mth.wrapDegrees(currentYaw - clientPrevYaw);
-        float dPitch = currentPitch - clientPrevPitch;
-        clientPrevYaw = currentYaw;
-        clientPrevPitch = currentPitch;
-
-        clientFreeYaw = Mth.clamp(clientFreeYaw - dYaw * 0.72f, -13.0f, 13.0f);
-        clientFreePitch = Mth.clamp(clientFreePitch - dPitch * 0.72f, -10.0f, 10.0f);
-
-        float returnSpeed = aiming ? 0.38f : 0.085f;
-        clientFreeYaw = Mth.lerp(returnSpeed, clientFreeYaw, 0.0f);
-        clientFreePitch = Mth.lerp(returnSpeed, clientFreePitch, 0.0f);
-
-        clientRecoilYaw = Mth.lerp(0.11f, clientRecoilYaw, 0.0f);
-        clientRecoilPitch = Mth.lerp(0.11f, clientRecoilPitch, 0.0f);
-        clientRecoilKickZ = Mth.lerp(0.16f, clientRecoilKickZ, 0.0f);
-
-        double dx = player.getX() - player.xo;
-        double dz = player.getZ() - player.zo;
-        double speed = Math.sqrt(dx * dx + dz * dz);
-        walkBobTime += (player.isSprinting() ? 0.16f : 0.10f) * (speed > 0.01 ? 1.0f : 0.25f);
-
-        float swayX = Mth.cos(walkBobTime) * (0.006f + (float) speed * 0.14f) * hipfireWeight;
-        float swayY = Math.abs(Mth.sin(walkBobTime)) * (0.005f + (float) speed * 0.12f) * hipfireWeight;
-
-        float freeScale = Mth.lerp(aimTransition, 1.0f, 0.04f);
-
-        float totalYaw = clientFreeYaw + clientRecoilYaw;
-        float totalPitch = clientFreePitch + clientRecoilPitch;
-
-        pose.translate(
-                (-0.032f * hipfireWeight) - swayX - (totalYaw * 0.0052f * freeScale),
-                (-0.068f * hipfireWeight) - swayY + (totalPitch * 0.0052f * freeScale) - (clientRecoilPitch * 0.0035f),
-                (-0.085f * hipfireWeight) + clientRecoilKickZ
-        );
-
-        pose.mulPose(Axis.YP.rotationDegrees((STANCE_YAW_DEG * hipfireWeight) - (totalYaw * 0.95f * freeScale)));
-        pose.mulPose(Axis.XP.rotationDegrees((STANCE_PITCH_DEG * hipfireWeight) - (totalPitch * 1.15f)));
-        pose.mulPose(Axis.ZP.rotationDegrees((2.2f * hipfireWeight) - (totalYaw * 0.42f * freeScale)));
     }
 }
